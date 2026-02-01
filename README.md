@@ -13,10 +13,12 @@ API REST en Go para identificación de canciones mediante análisis de audio fin
 Este proyecto implementa un sistema de reconocimiento de audio que permite identificar canciones a partir de fragmentos cortos (5-10 segundos). La aplicación:
 
 - Procesa una biblioteca de música local para crear una base de datos en memoria con "huellas digitales" de audio
+- Indexación paralela con múltiples workers para aprovechar CPUs multi-core
 - Expone una API REST con un endpoint que recibe fragmentos de audio
-- Identifica canciones mediante coincidencia de patrones acústicos
+- Identifica canciones mediante coincidencia de patrones acústicos con scoring robusto multi-factor
 - Funciona completamente offline (sin conexión a servicios externos)
-- Persistencia del índice en disco para evitar re-procesamiento
+- Persistencia del índice en disco con checkpoints para recuperación ante fallos
+- Graceful shutdown y panic recovery para máxima estabilidad
 
 ## Cómo Funciona
 
@@ -51,9 +53,29 @@ Cuando llega un fragmento desconocido:
 1. Se generan los hashes del fragmento (mismo proceso)
 2. Se buscan coincidencias de hashes en el índice
 3. Se calculan offsets relativos para cada canción candidata
-4. Se agrupan coincidencias por canción y alineación temporal
+4. Se agrupan coincidencias por canción y alineación temporal (bins de 0.2s)
 5. La canción con más coincidencias alineadas es la ganadora
-6. Se calcula un score de confianza basado en número de matches
+6. Se calcula un score de confianza robusto (ver sección siguiente)
+
+#### 6. **Algoritmo de Scoring Robusto**
+Para reducir falsos positivos, el sistema usa un scoring multi-factor:
+
+| Factor | Peso | Descripción |
+|--------|------|-------------|
+| `alignmentRatio` | 45% | % de matches alineados vs dispersos (penaliza colisiones aleatorias) |
+| `matchCountFactor` | 30% | Bonus logarítmico por cantidad absoluta de matches |
+| `densityFactor` | 25% | Matches por segundo de audio consultado |
+
+**Fórmula:**
+```
+rawScore = 0.45 * alignmentRatio + 0.30 * matchCountFactor + 0.25 * densityFactor
+confidence = sigmoid(rawScore, inflection=0.35, slope=12)
+```
+
+**Por qué funciona:**
+- **alignmentRatio**: Si una canción tiene 100 matches pero solo 10 alineados en el mismo offset temporal, el ratio es 0.1, lo que penaliza fuertemente (indica colisiones aleatorias)
+- **Bins de 0.2s**: Reduce la probabilidad de que matches aleatorios caigan en el mismo bin por casualidad
+- **Umbrales estrictos**: Se requieren al menos 20 matches alineados con confianza >= 40%
 
 ### Ventajas de Este Enfoque
 
@@ -212,11 +234,19 @@ make help
 # Primera vez o cuando agregues nuevas canciones
 ./shazam index --dir /ruta/a/tu/musica --output ./index.db
 
+# Opciones avanzadas de indexación:
+./shazam index --dir /ruta/a/tu/musica \
+  --output ./index.db \
+  --workers 4 \           # Número de workers paralelos (0 = auto)
+  --save-interval 100     # Guardar checkpoint cada N canciones
+
 # O usando make
 make index MUSIC_DIR=/ruta/a/tu/musica
 ```
 
 Esto procesará todos los archivos de audio en el directorio y generará el archivo `index.db` con las huellas digitales.
+
+**Nota**: Solo se procesan los primeros 45 segundos de cada canción, lo cual es suficiente para generar un fingerprint único y reduce significativamente el tiempo de indexación y uso de memoria.
 
 #### 2. Iniciar el servidor
 
@@ -227,6 +257,8 @@ Esto procesará todos los archivos de audio en el directorio y generará el arch
 # O usando make
 make run
 ```
+
+**Nota**: El servidor soporta graceful shutdown. Al recibir `Ctrl+C` (SIGINT) o SIGTERM, esperará hasta 30 segundos para completar las requests en curso antes de terminar.
 
 #### 3. Identificar una canción
 
@@ -553,8 +585,8 @@ export SHAZAM_INDEX_PATH=./index.db
 # Nivel de log: debug, info, warn, error (default: info)
 export SHAZAM_LOG_LEVEL=info
 
-# Umbral de confianza mínimo para matches (default: 0.5)
-export SHAZAM_CONFIDENCE_THRESHOLD=0.5
+# Umbral de confianza mínimo para matches (default: 0.40)
+export SHAZAM_CONFIDENCE_THRESHOLD=0.40
 ```
 
 ### Archivo de Configuración (config.yaml)
@@ -563,7 +595,7 @@ export SHAZAM_CONFIDENCE_THRESHOLD=0.5
 server:
   port: 8080
   host: "0.0.0.0"
-  max_upload_size: 20971520  # 20MB
+  max_upload_size: 52428800  # 50MB
   read_timeout: 60           # 60 segundos
   write_timeout: 120         # 120 segundos
   idle_timeout: 240          # 240 segundos
@@ -574,27 +606,36 @@ indexer:
   hop_size: 512
   peak_threshold: 0.5
   hash_fan_value: 5
+  max_audio_duration: 45     # Procesa solo los primeros 45 segundos de cada canción
+  num_workers: 0             # 0 = auto-detectar núcleos de CPU
+  save_interval: 50          # Guardar checkpoint cada N canciones
 
 matcher:
-  confidence_threshold: 0.15  # 15% mínimo (ajustado desde 0.5)
-  min_matches_required: 5     # Mínimo 5 fingerprints coincidentes
+  confidence_threshold: 0.40  # 40% mínimo (ajustado para reducir falsos positivos)
+  min_matches_required: 20    # Mínimo 20 fingerprints alineados
+  bin_size: 0.2               # Tamaño del bin para histograma de offsets (segundos)
   max_candidates: 10
 ```
 
 ## Rendimiento Esperado
 
-- **Indexación**: ~4 canciones en 2-5 minutos (depende del CPU y duración)
+- **Indexación**:
+  - Procesamiento paralelo con múltiples workers (auto-detecta núcleos de CPU)
+  - Solo procesa los primeros 45 segundos de cada canción (suficiente para fingerprint único)
+  - Checkpoints automáticos cada 50 canciones para recuperación ante fallos
 - **Consulta**:
   - Fragmento de 5-10 segundos: ~3-8 segundos
   - Fragmento de 30 segundos: ~10-20 segundos
-  - Fragmento de 60 segundos: ~20-40 segundos
+  - Fragmentos más largos se recortan automáticamente a 45 segundos
 - **Memoria**: ~50-100MB por 1000 canciones indexadas
 - **Precisión**: >85% con fragmentos de 5+ segundos sin ruido extremo
 - **Límites del servidor**:
-  - Tamaño máximo de archivo: 20MB
+  - Tamaño máximo de archivo: 50MB
   - Timeout de lectura: 60 segundos
   - Timeout de escritura: 120 segundos
   - Timeout de inactividad: 240 segundos
+  - Timeout de FFmpeg: 5 minutos por archivo
+  - Graceful shutdown con timeout de 30 segundos
 
 ## Formatos de Audio Soportados
 
@@ -607,9 +648,10 @@ matcher:
 ## Limitaciones Conocidas
 
 - No identifica versiones en vivo vs estudio (son huellas diferentes)
-- Requiere fragmentos de al menos 3-5 segundos
-- Sensible a pitch shifting extremo (cambios de tono)
+- Requiere fragmentos de al menos 5-10 segundos para resultados confiables
+- Sensible a pitch shifting extremo (cambios de tono >5%)
 - No funciona con canciones no indexadas previamente
+- Canciones muy similares del mismo género pueden generar falsos positivos marginales
 
 ## Troubleshooting
 
@@ -658,6 +700,23 @@ ffmpeg -i tu_archivo.mp3 -f null -
 # Usar fragmentos más largos (10-15 segundos)
 # Asegurar buena calidad de audio (sin ruido)
 ```
+
+### Falsos positivos: Match incorrecto con alta confianza
+
+**Posibles causas**:
+1. Canciones muy similares en la base de datos (mismo género, patrones similares)
+2. Fragmento con poca variación musical (intros, outros, silencios)
+3. Base de datos muy pequeña (pocas canciones para discriminar)
+
+**Solución**:
+1. Usar fragmentos de partes más distintivas de la canción (no intros genéricos)
+2. Aumentar `min_matches_required` en la configuración si persiste el problema
+3. Verificar que el fragmento tiene suficiente contenido musical (no silencio)
+
+El sistema usa un algoritmo de scoring robusto que considera:
+- Ratio de fingerprints coincidentes
+- Ratio de alineación (penaliza matches dispersos)
+- Cantidad absoluta de matches
 
 ### Performance: Procesamiento muy lento
 
@@ -757,9 +816,17 @@ MIT License
 - `github.com/dhowden/tag` - Extracción de metadata ID3
 - `github.com/sirupsen/logrus` - Logging estructurado
 
+### Optimizaciones Implementadas
+
+- Procesamiento paralelo con GoRoutines durante indexación (configurable con `--workers`)
+- Límite de duración de audio (45s) para reducir memoria y tiempo de procesamiento
+- Checkpoints durante indexación para recuperación ante fallos
+- Graceful shutdown del servidor con manejo de señales
+- Panic recovery middleware para estabilidad del servidor
+- Límites de memoria en queries para evitar OOM
+
 ### Optimizaciones Futuras
 
-- Usar GoRoutines para procesamiento paralelo durante indexación
 - Implementar cache LRU para búsquedas frecuentes
 - Compresión del índice en disco
 - Sharding del índice para colecciones muy grandes

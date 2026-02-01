@@ -2,14 +2,19 @@ package audio
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"fmt"
 	"io"
 	"math"
 	"os/exec"
+	"time"
 
 	"github.com/yourusername/shazam/pkg/utils"
 )
+
+// FFmpegTimeout is the maximum time allowed for FFmpeg to decode a file
+const FFmpegTimeout = 5 * time.Minute
 
 // AudioData represents decoded audio in PCM format
 type AudioData struct {
@@ -29,11 +34,16 @@ func DecodeAudio(filePath string) (*AudioData, error) {
 		return nil, fmt.Errorf("file not found: %s", filePath)
 	}
 
+	// Create context with timeout to prevent FFmpeg from hanging indefinitely
+	ctx, cancel := context.WithTimeout(context.Background(), FFmpegTimeout)
+	defer cancel()
+
 	// Use ffmpeg to decode to raw PCM float32 data
 	// -f f32le: output format float32 little-endian
 	// -ar 44100: resample to 44100 Hz
 	// -ac 1: convert to mono
-	cmd := exec.Command("ffmpeg",
+	cmd := exec.CommandContext(ctx,
+		"ffmpeg",
 		"-i", filePath,
 		"-f", "f32le",
 		"-ar", "44100",
@@ -46,7 +56,12 @@ func DecodeAudio(filePath string) (*AudioData, error) {
 	cmd.Stderr = &stderr
 
 	err := cmd.Run()
+	if ctx.Err() == context.DeadlineExceeded {
+		utils.Log.Errorf("FFmpeg timeout after %v for file: %s", FFmpegTimeout, filePath)
+		return nil, fmt.Errorf("ffmpeg timeout: decoding took longer than %v", FFmpegTimeout)
+	}
 	if err != nil {
+		utils.Log.Errorf("FFmpeg error for file %s: %v - %s", filePath, err, stderr.String())
 		return nil, fmt.Errorf("ffmpeg error: %v - %s", err, stderr.String())
 	}
 

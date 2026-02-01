@@ -1,9 +1,12 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -20,8 +23,10 @@ var (
 	verbose bool
 
 	// Index command flags
-	musicDir   string
-	outputPath string
+	musicDir     string
+	outputPath   string
+	numWorkers   int
+	saveInterval int
 
 	// Serve command flags
 	indexPath string
@@ -61,6 +66,8 @@ func init() {
 	// Index command flags
 	indexCmd.Flags().StringVarP(&musicDir, "dir", "d", defaultMusicDir, "Directory containing music files")
 	indexCmd.Flags().StringVarP(&outputPath, "output", "o", "./index.db", "Output path for the index database")
+	indexCmd.Flags().IntVarP(&numWorkers, "workers", "w", 0, "Number of parallel workers (0 = auto-detect CPU cores)")
+	indexCmd.Flags().IntVarP(&saveInterval, "save-interval", "s", 100, "Save database every N songs (for crash recovery)")
 
 	// Serve command flags
 	serveCmd.Flags().StringVarP(&indexPath, "index", "i", "./index.db", "Path to the index database")
@@ -94,6 +101,8 @@ func runIndex(cmd *cobra.Command, args []string) {
 		SpectrogramCfg: fingerprint.DefaultSpectrogramConfig(),
 		PeakCfg:        fingerprint.DefaultPeakConfig(),
 		FingerprintCfg: fingerprint.DefaultFingerprintConfig(),
+		NumWorkers:     numWorkers,
+		SaveInterval:   saveInterval,
 	}
 
 	// Create and run indexer
@@ -108,7 +117,7 @@ func runIndex(cmd *cobra.Command, args []string) {
 	db := idx.GetDatabase()
 	stats := db.Stats()
 
-	utils.Log.Infof("✅ Indexing complete!")
+	utils.Log.Infof("Indexing complete!")
 	utils.Log.Infof("   Songs indexed: %d", stats["song_count"])
 	utils.Log.Infof("   Unique hashes: %d", stats["unique_hashes"])
 	utils.Log.Infof("   Database saved to: %s", outputPath)
@@ -136,7 +145,7 @@ func runServe(cmd *cobra.Command, args []string) {
 	}
 
 	stats := db.Stats()
-	utils.Log.Infof("✅ Database loaded successfully")
+	utils.Log.Infof("Database loaded successfully")
 	utils.Log.Infof("   Songs: %d", stats["song_count"])
 	utils.Log.Infof("   Unique hashes: %d", stats["unique_hashes"])
 
@@ -160,13 +169,37 @@ func runServe(cmd *cobra.Command, args []string) {
 		IdleTimeout:  240 * time.Second, // Time to keep connection alive
 	}
 
-	utils.Log.Infof("🚀 Server listening on http://localhost%s", addr)
-	utils.Log.Infof("   POST http://localhost%s/api/v1/identify", addr)
-	utils.Log.Infof("   GET  http://localhost%s/api/v1/health", addr)
-	utils.Log.Infof("   Timeouts: Read=60s, Write=120s, Idle=240s")
+	// Setup signal handling for graceful shutdown
+	signalChan := make(chan os.Signal, 1)
+	signal.Notify(signalChan, os.Interrupt, syscall.SIGTERM, syscall.SIGINT, syscall.SIGQUIT)
 
-	err = server.ListenAndServe()
-	if err != nil {
-		utils.Log.Fatalf("Server failed: %v", err)
+	// Start server in a goroutine
+	go func() {
+		utils.Log.Infof("Server listening on http://localhost%s", addr)
+		utils.Log.Infof("   POST http://localhost%s/api/v1/identify", addr)
+		utils.Log.Infof("   GET  http://localhost%s/api/v1/health", addr)
+		utils.Log.Infof("   Timeouts: Read=60s, Write=120s, Idle=240s")
+		utils.Log.Infof("   Max upload size: 50MB")
+
+		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			utils.Log.Errorf("Server error: %v", err)
+			os.Exit(1)
+		}
+	}()
+
+	// Wait for shutdown signal
+	sig := <-signalChan
+	utils.Log.Warnf("Received signal: %v - initiating graceful shutdown...", sig)
+
+	// Create context with timeout for graceful shutdown
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer shutdownCancel()
+
+	// Attempt graceful shutdown
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		utils.Log.Errorf("Graceful shutdown failed: %v - forcing exit", err)
+		os.Exit(1)
 	}
+
+	utils.Log.Info("Server shutdown complete")
 }

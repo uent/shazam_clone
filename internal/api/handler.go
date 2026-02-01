@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"time"
 
 	"github.com/yourusername/shazam/internal/audio"
@@ -30,7 +31,7 @@ func NewAPIHandler(m *matcher.Matcher) *APIHandler {
 	return &APIHandler{
 		matcher:       m,
 		tempDir:       tempDir,
-		maxUploadSize: 20 * 1024 * 1024, // 20MB
+		maxUploadSize: 50 * 1024 * 1024, // 50MB
 	}
 }
 
@@ -127,26 +128,79 @@ func (h *APIHandler) HandleIdentify(w http.ResponseWriter, r *http.Request) {
 	h.sendJSON(w, response, http.StatusOK)
 }
 
+// logMemoryUsage logs current memory statistics
+func logMemoryUsage(stage string) {
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	utils.Log.Debugf("[Memory @ %s] Alloc: %d MB, TotalAlloc: %d MB, Sys: %d MB, NumGC: %d",
+		stage,
+		m.Alloc/1024/1024,
+		m.TotalAlloc/1024/1024,
+		m.Sys/1024/1024,
+		m.NumGC)
+}
+
+// MaxAudioDurationForIdentify is the maximum duration of audio to process for identification
+// 45 seconds provides good balance between accuracy and memory usage
+// Must match or be less than MaxAudioDurationForIndex
+const MaxAudioDurationForIdentify = 45.0 // seconds
+
 // processAudio decodes audio and matches it
 func (h *APIHandler) processAudio(filePath string) (*matcher.MatchResult, error) {
+	logMemoryUsage("start-processing")
+
 	// Decode audio
+	utils.Log.Debugf("Starting audio decode for: %s", filePath)
 	audioData, err := audio.DecodeAudio(filePath)
 	if err != nil {
+		utils.Log.Errorf("Audio decoding failed for %s: %v", filePath, err)
 		return nil, fmt.Errorf("audio decoding failed: %v", err)
+	}
+	utils.Log.Infof("Audio decoded: %.2f seconds, %d samples", audioData.Duration, len(audioData.Samples))
+	logMemoryUsage("after-decode")
+
+	// Limit audio duration to prevent memory issues with long files
+	// For identification, we only need a segment (60 seconds is plenty)
+	if audioData.Duration > MaxAudioDurationForIdentify {
+		utils.Log.Infof("Audio too long (%.2fs), trimming to first %.2fs for identification",
+			audioData.Duration, MaxAudioDurationForIdentify)
+
+		// Use the FIRST N seconds (beginning of song is indexed the same way)
+		endSample := int(MaxAudioDurationForIdentify * float64(audioData.SampleRate))
+		if endSample > len(audioData.Samples) {
+			endSample = len(audioData.Samples)
+		}
+		audioData.Samples = audioData.Samples[:endSample]
+		audioData.Duration = float64(endSample) / float64(audioData.SampleRate)
+
+		runtime.GC()
+		logMemoryUsage("after-trim")
 	}
 
 	// Extract fingerprints
+	utils.Log.Debugf("Starting fingerprint extraction for %.2fs of audio", audioData.Duration)
 	fingerprints, err := fingerprint.ExtractFromAudio(audioData)
 	if err != nil {
+		utils.Log.Errorf("Fingerprint extraction failed for %s: %v", filePath, err)
 		return nil, fmt.Errorf("fingerprint extraction failed: %v", err)
 	}
+	utils.Log.Debugf("Extracted %d fingerprints", len(fingerprints))
+	logMemoryUsage("after-fingerprint")
+
+	// Force garbage collection to free memory from large audio arrays
+	audioData = nil
+	runtime.GC()
+	logMemoryUsage("after-gc")
 
 	// Match
+	utils.Log.Debugf("Starting matching against database")
 	result, err := h.matcher.Match(fingerprints)
 	if err != nil {
+		utils.Log.Warnf("No match found for %s: %v", filePath, err)
 		return nil, fmt.Errorf("no match found: %v", err)
 	}
 
+	logMemoryUsage("end-processing")
 	return result, nil
 }
 

@@ -78,30 +78,53 @@ func (db *Database) AddSong(info *SongInfo, fingerprints []fingerprint.Fingerpri
 	return nil
 }
 
+// MaxMatchesPerQuery limits the total number of matches to prevent memory exhaustion
+const MaxMatchesPerQuery = 500000
+
 // Query searches for matching hashes in the database
 func (db *Database) Query(fingerprints []fingerprint.Fingerprint) ([]HashMatch, error) {
 	if len(fingerprints) == 0 {
 		return nil, fmt.Errorf("no fingerprints to query")
 	}
 
+	utils.Log.Debugf("Querying database with %d fingerprints", len(fingerprints))
+
 	db.mu.RLock()
 	defer db.mu.RUnlock()
 
-	var allMatches []HashMatch
+	// Pre-allocate with estimated capacity to reduce allocations
+	// Estimate ~2 matches per fingerprint on average
+	estimatedCapacity := len(fingerprints) * 2
+	if estimatedCapacity > MaxMatchesPerQuery {
+		estimatedCapacity = MaxMatchesPerQuery
+	}
+	allMatches := make([]HashMatch, 0, estimatedCapacity)
+
+	matchCount := 0
+	hashHits := 0
 
 	// Find matches for each fingerprint hash
 	for _, fp := range fingerprints {
 		if matches, found := db.index[fp.Hash]; found {
+			hashHits++
 			// Add the query time offset to each match for alignment
 			for _, match := range matches {
+				if matchCount >= MaxMatchesPerQuery {
+					utils.Log.Warnf("Query reached max matches limit (%d), stopping early", MaxMatchesPerQuery)
+					goto done
+				}
 				matchWithOffset := HashMatch{
 					SongID:     match.SongID,
 					TimeOffset: match.TimeOffset - fp.TimeOffset,
 				}
 				allMatches = append(allMatches, matchWithOffset)
+				matchCount++
 			}
 		}
 	}
+
+done:
+	utils.Log.Debugf("Query complete: %d hash hits, %d total matches", hashHits, len(allMatches))
 
 	return allMatches, nil
 }

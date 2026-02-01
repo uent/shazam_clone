@@ -43,6 +43,7 @@ logs/
 
 # Directorio de música personal (puede ser muy grande)
 /music/
+.music_db
 
 # Fixtures de test (archivos pequeños para tests unitarios)
 /test/fixtures/*.mp3

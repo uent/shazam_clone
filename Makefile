@@ -179,7 +179,7 @@ test-unit:
 	@echo "✅ Tests unitarios completados"
 
 ## index: Indexar biblioteca de música
-## SHAZAM_MUSIC_DIR=/mnt/f/musica/ make index
+## SHAZAM_MUSIC_DIR=/mnt/c/Users/jnn_z/Desktop/Proyectos/Shazam/.music_db/ make index
 index: build
 	@echo "🎵 Indexando biblioteca de música..."
 	@if [ ! -d "$(MUSIC_DIR)" ]; then \

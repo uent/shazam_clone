@@ -3,6 +3,7 @@ package fingerprint
 import (
 	"fmt"
 	"math"
+	"runtime/debug"
 
 	"github.com/madelynnblue/go-dsp/fft"
 	"github.com/yourusername/shazam/pkg/utils"
@@ -32,7 +33,18 @@ type Spectrogram struct {
 }
 
 // ComputeSpectrogram calculates the spectrogram using FFT
-func ComputeSpectrogram(samples []float64, config SpectrogramConfig) (*Spectrogram, error) {
+func ComputeSpectrogram(samples []float64, config SpectrogramConfig) (spectrogram *Spectrogram, err error) {
+	// Recover from any panics in FFT library
+	defer func() {
+		if r := recover(); r != nil {
+			stack := debug.Stack()
+			utils.Log.Errorf("PANIC in spectrogram computation: %v", r)
+			utils.Log.Errorf("Stack trace:\n%s", string(stack))
+			err = fmt.Errorf("spectrogram computation panic: %v", r)
+			spectrogram = nil
+		}
+	}()
+
 	if len(samples) == 0 {
 		return nil, fmt.Errorf("empty audio samples")
 	}
@@ -48,6 +60,12 @@ func ComputeSpectrogram(samples []float64, config SpectrogramConfig) (*Spectrogr
 	numFrames := (len(samples)-config.WindowSize)/config.HopSize + 1
 	if numFrames <= 0 {
 		return nil, fmt.Errorf("audio too short for given window size")
+	}
+
+	// Check for potential memory issues with very long audio
+	estimatedMemMB := (numFrames * (config.WindowSize/2 + 1) * 8) / (1024 * 1024)
+	if estimatedMemMB > 500 {
+		utils.Log.Warnf("Large spectrogram will use ~%d MB of memory", estimatedMemMB)
 	}
 
 	// Frequency bins (only positive frequencies, up to Nyquist)
@@ -69,6 +87,12 @@ func ComputeSpectrogram(samples []float64, config SpectrogramConfig) (*Spectrogr
 		startIdx := frameIdx * config.HopSize
 		endIdx := startIdx + config.WindowSize
 
+		// Bounds check to prevent panic
+		if endIdx > len(samples) {
+			utils.Log.Warnf("Frame %d exceeds sample bounds, stopping at frame %d", frameIdx, frameIdx-1)
+			break
+		}
+
 		// Extract frame
 		frame := make([]float64, config.WindowSize)
 		copy(frame, samples[startIdx:endIdx])
@@ -78,12 +102,15 @@ func ComputeSpectrogram(samples []float64, config SpectrogramConfig) (*Spectrogr
 			frame[i] *= hannWindow[i]
 		}
 
-		// Compute FFT
+		// Compute FFT with additional safety
 		spectrum := fft.FFTReal(frame)
+		if spectrum == nil {
+			return nil, fmt.Errorf("FFT returned nil for frame %d", frameIdx)
+		}
 
 		// Calculate magnitudes (only positive frequencies)
 		frameMagnitudes := make([]float64, numFreqBins)
-		for i := 0; i < numFreqBins; i++ {
+		for i := 0; i < numFreqBins && i < len(spectrum); i++ {
 			real := real(spectrum[i])
 			imag := imag(spectrum[i])
 			magnitude := math.Sqrt(real*real + imag*imag)

@@ -2,6 +2,7 @@ package fingerprint
 
 import (
 	"fmt"
+	"runtime/debug"
 
 	"github.com/yourusername/shazam/internal/audio"
 	"github.com/yourusername/shazam/pkg/utils"
@@ -111,32 +112,57 @@ func ExtractFromAudioWithConfig(
 	specConfig SpectrogramConfig,
 	peakConfig PeakConfig,
 	fpConfig FingerprintConfig,
-) ([]Fingerprint, error) {
+) (fingerprints []Fingerprint, err error) {
+	// Recover from any panics in FFT or other processing
+	defer func() {
+		if r := recover(); r != nil {
+			stack := debug.Stack()
+			utils.Log.Errorf("PANIC in fingerprint extraction: %v", r)
+			utils.Log.Errorf("Stack trace:\n%s", string(stack))
+			err = fmt.Errorf("fingerprint extraction panic: %v", r)
+			fingerprints = nil
+		}
+	}()
+
 	if audioData == nil || len(audioData.Samples) == 0 {
 		return nil, fmt.Errorf("empty audio data")
 	}
 
-	utils.Log.Infof("Extracting fingerprints from %.2fs of audio", audioData.Duration)
+	utils.Log.Infof("Extracting fingerprints from %.2fs of audio (%d samples)",
+		audioData.Duration, len(audioData.Samples))
 
 	// Step 1: Compute spectrogram
+	utils.Log.Debugf("Step 1/3: Computing spectrogram (window=%d, hop=%d)",
+		specConfig.WindowSize, specConfig.HopSize)
 	spec, err := ComputeSpectrogram(audioData.Samples, specConfig)
 	if err != nil {
+		utils.Log.Errorf("Spectrogram computation failed: %v", err)
 		return nil, fmt.Errorf("spectrogram computation failed: %v", err)
 	}
+	timeFrames, freqBins := spec.Dimensions()
+	utils.Log.Debugf("Spectrogram computed: %d time frames x %d frequency bins", timeFrames, freqBins)
 
 	// Step 2: Extract peaks
+	utils.Log.Debugf("Step 2/3: Extracting peaks (threshold=%.1f dB, maxPerFrame=%d)",
+		peakConfig.MagnitudeThreshold, peakConfig.MaxPeaksPerFrame)
 	peaks, err := ExtractPeaks(spec, peakConfig)
 	if err != nil {
+		utils.Log.Errorf("Peak extraction failed: %v", err)
 		return nil, fmt.Errorf("peak extraction failed: %v", err)
 	}
 
 	if len(peaks) == 0 {
+		utils.Log.Warnf("No peaks found in audio - audio may be silent or too short")
 		return nil, fmt.Errorf("no peaks found in audio")
 	}
+	utils.Log.Debugf("Extracted %d peaks", len(peaks))
 
 	// Step 3: Generate fingerprints
-	fingerprints, err := GenerateFingerprints(peaks, fpConfig)
+	utils.Log.Debugf("Step 3/3: Generating fingerprints (fanValue=%d, maxTimeDelta=%.1fs)",
+		fpConfig.FanValue, fpConfig.MaxTimeDelta)
+	fingerprints, err = GenerateFingerprints(peaks, fpConfig)
 	if err != nil {
+		utils.Log.Errorf("Fingerprint generation failed: %v", err)
 		return nil, fmt.Errorf("fingerprint generation failed: %v", err)
 	}
 
