@@ -1,0 +1,68 @@
+# Binarios compilados
+/bin/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Archivos de test
+*.test
+coverage.out
+coverage.html
+
+# Archivos de build
+*.o
+*.a
+
+# Archivos de Go
+vendor/
+go.work
+go.work.sum
+
+# Base de datos del índice
+*.db
+index.db
+
+# Archivos de configuración local
+config.local.yaml
+.env
+.env.local
+
+# Logs
+*.log
+logs/
+
+# IDEs y editores
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Directorio de música personal (puede ser muy grande)
+/music/
+
+# Fixtures de test (archivos pequeños para tests unitarios)
+/test/fixtures/*.mp3
+/test/fixtures/*.wav
+/test/fixtures/*.flac
+/test/fixtures/*.ogg
+/test/fixtures/*.m4a
+
+# Mantener el directorio pero ignorar archivos grandes
+!test/fixtures/.gitkeep
+
+# IMPORTANTE: example_music/ NO se ignora - son canciones de ejemplo del proyecto
+# y deben estar disponibles en el repositorio para testing
+
+# Archivos temporales
+/tmp/
+*.tmp
+*.bak
+
+# Cobertura y reportes
+*.cover
+*.coverprofile
+test-results/
